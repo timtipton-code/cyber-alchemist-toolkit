@@ -1,0 +1,7 @@
+# One target per line. Lines starting with # are ignored.
+# TLS (port 443 if no port is given)
+www.example.com
+mail.example.com:993
+# SSH (port 22 if no port is given)
+ssh://bastion.example.com
+ssh://10.0.0.5:2222

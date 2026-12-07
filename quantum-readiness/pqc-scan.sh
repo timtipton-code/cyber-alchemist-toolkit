@@ -9,6 +9,8 @@
 #   3. Parses certificates in the folders you name (and the macOS System keychain).
 #   4. Probes the TLS and SSH endpoints you list for hybrid post-quantum key exchange
 #      (X25519MLKEM768 for TLS, mlkem768x25519-sha256 / sntrup761x25519-sha512 for SSH).
+#   5. Checks each TLS certificate chain for a CA key on ECDSA P-256. Chrome 164 and later
+#      blocks those chains from March 15, 2027 (added in v1.1, December 2026).
 #
 # Usage:
 #   ./pqc-scan.sh [-t targets.txt] [-c /path/to/certs]... [-o output_dir]
@@ -22,7 +24,8 @@
 # Output: a CSV of findings plus a short summary on screen.
 # Priority values:
 #   ACT   classical-only key exchange on a live service (harvest-now, decrypt-later exposure),
-#         or keys/signatures that are already weak today (RSA < 2048, SHA-1, MD5)
+#         keys/signatures that are already weak today (RSA < 2048, SHA-1, MD5),
+#         or a TLS chain that runs through an ECDSA P-256 CA (Chrome distrust, March 15, 2027)
 #   PLAN  classical certificate keys and signatures (RSA, ECDSA, Ed25519) that need a
 #         post-quantum replacement on your roadmap
 #   OK    post-quantum or hybrid already in place
@@ -166,6 +169,7 @@ classify_cert() { # $1 = PEM file holding exactly one cert, $2 = source label
   CURVE=$(echo "$TXT" | awk -F': ' '/NIST CURVE:/{print $2; exit}')
   [ -z "$CURVE" ] && CURVE=$(echo "$TXT" | awk -F': ' '/ASN1 OID:/{print $2; exit}')
   ALG="$PKA${BITS:+ $BITS}${CURVE:+ $CURVE}"
+  ISCA=0; echo "$TXT" | grep -q 'CA:TRUE' && ISCA=1
   P=PLAN; F="Classical certificate key. Needs a post-quantum (ML-DSA) or composite replacement on the roadmap."
   case "$PKA" in
     *ML-DSA*|*SLH-DSA*|*mldsa*|*slhdsa*|*MLDSA*) P=OK; F="Post-quantum signature key." ;;
@@ -173,7 +177,12 @@ classify_cert() { # $1 = PEM file holding exactly one cert, $2 = source label
       if [ -n "$BITS" ] && [ "$BITS" -lt 2048 ]; then P=ACT; F="RSA key under 2048 bits is weak today."; fi ;;
     id-ecPublicKey|*EC*)
       case "$CURVE" in
-        *P-256*|*prime256v1*|*secp256*) F="ECDSA P-256 key. The Dec 2026 NSA checklist flags curves below P-384; prioritize replacement." ;;
+        *P-256*|*prime256v1*|*secp256r1*)
+          if [ "$ISCA" = "1" ]; then
+            F="CA key on ECDSA P-256. If this CA is publicly trusted, Chrome 164+ blocks every chain through it from March 15, 2027. If it is a private CA, plan a move to P-384 or RSA-3072+."
+          else
+            F="ECDSA P-256 key. Chrome asks site operators to move server keys off P-256, and the Dec 2026 NSA checklist flags curves below P-384; prioritize replacement."
+          fi ;;
       esac ;;
     ED25519|*25519*|ED448) F="EdDSA key. The Dec 2026 NSA checklist flags Ed25519; prioritize replacement." ;;
   esac
@@ -181,6 +190,44 @@ classify_cert() { # $1 = PEM file holding exactly one cert, $2 = source label
     *sha1*|*SHA1*|*md5*|*MD5*) P=ACT; F="Signed with SHA-1 or MD5, which is weak today. Reissue. $F" ;;
   esac
   add certificate "$2" "$SUBJ" "$ALG" "sig=$SIG; expires=$END" "$P" "$F"
+}
+
+cert_is_p256() { # $1 = PEM file holding one cert; prints 1 if its public key is ECDSA P-256
+  "$OSSL" x509 -in "$1" -noout -text 2>/dev/null | grep -qE 'NIST CURVE: P-256|ASN1 OID: (prime256v1|secp256r1)' && echo 1 || echo 0
+}
+cert_cn() { "$OSSL" x509 -in "$1" -noout -subject 2>/dev/null | sed 's/^subject= *//; s/.*CN *= *//; s/,.*//'; }
+
+check_chain() { # $1 = file with the chain the server sent (leaf first), $2 = target label
+  rm -f "$WORK"/ch_*.pem
+  awk -v d="$WORK" '/-----BEGIN CERTIFICATE-----/{n++; f=sprintf("%s/ch_%02d.pem",d,n)} n{print > f} /-----END CERTIFICATE-----/{close(f)}' "$1"
+  BAD=""; N=0; LAST=""
+  for c in "$WORK"/ch_*.pem; do
+    [ -f "$c" ] || continue
+    N=$((N+1)); LAST="$c"
+    [ "$N" = "1" ] && continue                      # leaf key is not part of the Chrome rule
+    [ "$(cert_is_p256 "$c")" = "1" ] && BAD="${BAD:+$BAD; }$(cert_cn "$c")"
+  done
+  [ "$N" -ge 1 ] || return
+  # The root is usually not sent. Follow the top certificate's AIA "CA Issuers" link one level up.
+  NOTE="served chain"
+  if [ -n "$LAST" ] && command -v curl >/dev/null 2>&1; then
+    SUBJ_L=$("$OSSL" x509 -in "$LAST" -noout -subject 2>/dev/null | sed 's/^subject= *//')
+    ISS_L=$("$OSSL" x509 -in "$LAST" -noout -issuer 2>/dev/null | sed 's/^issuer= *//')
+    if [ "$SUBJ_L" != "$ISS_L" ]; then
+      URI=$("$OSSL" x509 -in "$LAST" -noout -ext authorityInfoAccess 2>/dev/null | sed -n 's/.*CA Issuers - URI:\(http[^ ]*\).*/\1/p' | head -1)
+      if [ -n "$URI" ] && run_to curl -fsS --max-time "$TIMEOUT_SECS" -o "$WORK/issuer.bin" "$URI" 2>/dev/null; then
+        if "$OSSL" x509 -inform DER -in "$WORK/issuer.bin" -out "$WORK/issuer.pem" 2>/dev/null || "$OSSL" x509 -in "$WORK/issuer.bin" -out "$WORK/issuer.pem" 2>/dev/null; then
+          NOTE="served chain plus the issuer fetched from AIA"
+          [ "$(cert_is_p256 "$WORK/issuer.pem")" = "1" ] && BAD="${BAD:+$BAD; }$(cert_cn "$WORK/issuer.pem")"
+        fi
+      fi
+    fi
+  fi
+  if [ -n "$BAD" ]; then
+    add tls-chain "$2" "CA key check" "ECDSA P-256 CA" "$BAD" ACT "Chain runs through a CA with an ECDSA P-256 key. Chrome 164+ shows a full-page warning for this chain from March 15, 2027, whenever the certificate was issued. Ask your CA or hosting provider for a P-384 or RSA chain now."
+  else
+    add tls-chain "$2" "CA key check" "no P-256 CA key" "checked: $NOTE" OK "No ECDSA P-256 CA key found in this chain."
+  fi
 }
 
 split_and_classify() { # $1 = file that may hold a bundle, $2 = label
@@ -211,15 +258,17 @@ fi
 # ---------------------------------------------------------------- 4. remote targets
 probe_tls() { # host port
   H="$1"; PT="$2"; T="$H:$PT"
-  OUT=$(echo | run_to "$OSSL" s_client -connect "$T" -servername "$H" 2>&1)
+  OUT=$(echo | run_to "$OSSL" s_client -connect "$T" -servername "$H" -showcerts 2>&1)
   if ! echo "$OUT" | grep -q 'BEGIN CERTIFICATE\|Cipher is\|Protocol'; then
     add tls "$T" connect "" "" INFO "No TLS handshake (unreachable, filtered or not TLS)."; return
   fi
   PROTO=$(echo "$OUT" | sed -n 's/^ *Protocol *: *//p; s/^Protocol version: //p' | head -1)
   GRP=$(echo "$OUT" | sed -n 's/^Negotiated TLS1.3 group: //p; s/^Peer Temp Key: //p; s/^Server Temp Key: //p' \
         | grep -v '<NULL>' | head -1 | cut -d, -f1)
-  echo "$OUT" | awk '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/' > "$WORK/leaf.pem"
+  echo "$OUT" | awk '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/' > "$WORK/chain.pem"
+  awk '/-----BEGIN CERTIFICATE-----/{n++} n==1{print} /-----END CERTIFICATE-----/{if(n==1) exit}' "$WORK/chain.pem" > "$WORK/leaf.pem"
   [ -s "$WORK/leaf.pem" ] && classify_cert "$WORK/leaf.pem" "$T (leaf)"
+  [ -s "$WORK/chain.pem" ] && check_chain "$WORK/chain.pem" "$T"
   if [ "$OSSL_PQ" = "1" ]; then
     PQOUT=$(echo | run_to "$OSSL" s_client -connect "$T" -servername "$H" -groups X25519MLKEM768 -tls1_3 2>&1)
     if echo "$PQOUT" | grep -q '^Negotiated TLS1.3 group: X25519MLKEM768'; then
@@ -268,7 +317,7 @@ fi
 count() { awk -F'","' -v p="$1" 'NR>1 && $8==p{n++} END{print n+0}' "$CSV"; }
 echo
 echo "Post-quantum readiness scan complete."
-echo "  ACT  : $(count ACT)   (fix first: classical-only key exchange, weak keys or hashes)"
+echo "  ACT  : $(count ACT)   (fix first: classical-only key exchange, weak keys or hashes, P-256 CA chains)"
 echo "  PLAN : $(count PLAN)   (classical certificates and signatures to replace on a roadmap)"
 echo "  OK   : $(count OK)"
 echo "  INFO : $(count INFO)"

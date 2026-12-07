@@ -90,6 +90,16 @@ function Get-CertKeyInfo([System.Security.Cryptography.X509Certificates.X509Cert
   [pscustomobject]@{ Algorithm = $alg; Size = $size; Signature = $Cert.SignatureAlgorithm.FriendlyName }
 }
 
+function Test-IsCA($Cert) {
+  foreach ($e in $Cert.Extensions) {
+    if ($e.Oid.Value -eq '2.5.29.19') {
+      try { return ([System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]$e).CertificateAuthority } catch { }
+      try { return (New-Object System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension($e, $e.Critical)).CertificateAuthority } catch { }
+    }
+  }
+  return $false
+}
+
 function Test-Cert($Cert, $Source) {
   $k = Get-CertKeyInfo $Cert
   $algText = if ($k.Size) { "$($k.Algorithm) $($k.Size)" } else { $k.Algorithm }
@@ -97,7 +107,11 @@ function Test-Cert($Cert, $Source) {
   if ($k.Algorithm -match '^(ML-DSA|SLH-DSA|ML-KEM)') { $p = 'OK'; $f = 'Post-quantum key.' }
   elseif ($k.Algorithm -eq 'RSA' -and $k.Size -and [int]$k.Size -lt 2048) { $p = 'ACT'; $f = 'RSA key under 2048 bits is weak today.' }
   elseif ($k.Algorithm -eq 'DSA') { $p = 'ACT'; $f = 'DSA key is deprecated.' }
-  elseif ($k.Algorithm -match 'P-256|secp256k1|brainpoolP256|Ed25519') {
+  elseif ($k.Algorithm -match 'P-256' -and (Test-IsCA $Cert)) {
+    $f = 'CA key on ECDSA P-256. If this CA is publicly trusted, Chrome 164+ blocks every chain through it from March 15, 2027. If it is a private CA, plan a move to P-384 or RSA-3072+.' }
+  elseif ($k.Algorithm -match 'P-256') {
+    $f = 'ECDSA P-256 key. Chrome asks site operators to move server keys off P-256, and the Dec 2026 NSA checklist flags curves below P-384; prioritize replacement.' }
+  elseif ($k.Algorithm -match 'secp256k1|brainpoolP256|Ed25519') {
     $f = "$($k.Algorithm) key. The Dec 2026 NSA checklist flags curves below P-384 and Ed25519; prioritize replacement." }
   if ($k.Signature -match 'sha1|md5') { $p = 'ACT'; $f = "Signed with $($k.Signature), which is weak today. Reissue. $f" }
   $detail = "sig=$($k.Signature); expires=$($Cert.NotAfter.ToString('yyyy-MM-dd')); thumbprint=$($Cert.Thumbprint)"

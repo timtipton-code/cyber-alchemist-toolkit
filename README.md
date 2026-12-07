@@ -6,6 +6,6 @@ Each folder is a self-contained release with its own README and checksums. Every
 
 | Folder | Released | Purpose |
 |---|---|---|
-| [`quantum-readiness`](quantum-readiness/) | December 3, 2026 | Read-only. Inventory classical public-key cryptography and test TLS and SSH for hybrid post-quantum key exchange |
+| [`quantum-readiness`](quantum-readiness/) | December 3, 2026 (v1.1 December 7, 2026) | Read-only. Inventory classical public-key cryptography, test TLS and SSH for hybrid post-quantum key exchange, and flag certificate chains Chrome will block from March 15, 2027 |
 
 MIT licensed. See `LICENSE` and `SECURITY.md`.
